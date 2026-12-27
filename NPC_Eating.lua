@@ -12,7 +12,9 @@ local LIMB_STRETCH = 1.7
 local STRING_COLOR = Color3.fromRGB(150, 0, 0)
 local WALK_SPEED = 7
 local JUMP_POWER = 50
-local FLEE_SPEED = 12
+local FLEE_SPEED = 14
+local FLEE_TIME = 5
+local SIGHT_RANGE = 45
 local FLEE_RANGE = 12
 local LOOK_RANGE = 30
 local WANDER_RANGE = 30
@@ -682,6 +684,25 @@ local function frontOfMe(side)
 	return CFrame.lookAt(position, position - look)
 end
 
+-- NPCs that can see what is happening to the victim run away
+local function scareWitnesses(victim)
+	local char = lp.Character
+	local mine = char and char:FindFirstChild("HumanoidRootPart")
+	if not mine then return end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	params.FilterDescendantsInstances = { char, victim }
+	for model, rec in pairs(hatNPCs) do
+		if model ~= victim and rec.root and not rec.eaten then
+			local offset = mine.Position - rec.root.Position
+			if offset.Magnitude < SIGHT_RANGE and not workspace:Raycast(rec.root.Position, offset, params) then
+				rec.fleeUntil = os.clock() + FLEE_TIME
+			end
+		end
+	end
+end
+
 local function eat(npc, limb)
 	if busy or down[npc] or (hatNPCs[npc] and hatNPCs[npc].eaten) then return end
 	local char = lp.Character
@@ -692,6 +713,7 @@ local function eat(npc, limb)
 	if not (hum and root and nHum and nRoot) then return end
 	if hum.Health <= 0 or nHum.Health <= 0 then return end
 	if hum.RigType ~= Enum.HumanoidRigType.R6 or nHum.RigType ~= Enum.HumanoidRigType.R6 then return end
+	scareWitnesses(npc)
 	busy = true
 
 	local mine, theirs = getMotors(char), getMotors(npc)
@@ -1196,7 +1218,7 @@ _G.EatNPCCleanup = function()
 	fx:Destroy()
 end
 
-local REANIMATOR_URL = "https://protect.blackair.dev/api/v1/load/7c5f2957-935d-4639-ae68-cb664beeb672"
+local REANIMATOR_URL = "https://protect.blackair.dev/api/v1/load/d012b61f-9cdf-4016-9a7a-fbbb71372c32"
 local setHidden = sethiddenproperty or set_hidden_property
 
 local function at(x, y, z) return CFrame.new(x, y, z) end
@@ -1512,7 +1534,7 @@ local function wander(rec, dt)
 	local mine = char and char:FindFirstChild("HumanoidRootPart")
 	local away = mine and Vector3.new(pos.X - mine.Position.X, 0, pos.Z - mine.Position.Z)
 	local distance = away and away.Magnitude or math.huge
-	local scared = false
+	local scared = os.clock() < (rec.fleeUntil or 0) and away ~= nil and distance > 0.1
 	local holding = tool ~= nil and tool.Parent == char
 
 	local now = os.clock()
