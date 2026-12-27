@@ -13,7 +13,9 @@ local STRING_COLOR = Color3.fromRGB(150, 0, 0)
 local WALK_SPEED = 7
 local JUMP_POWER = 50
 local FLEE_SPEED = 14
-local FLEE_TIME = 5
+local FLEE_TIME = 8
+local IDLE_TIME = 12
+local VISIT_RANGE = 35
 local SIGHT_RANGE = 45
 local FLEE_RANGE = 12
 local LOOK_RANGE = 30
@@ -1521,6 +1523,47 @@ local function turnHead(rec, target, dt)
 	neck.C0 = CFrame.new(0, 1, 0) * CFrame.Angles(0, rec.yaw, 0) * CFrame.new(0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0)
 end
 
+local stillSpot, stillSince = nil, os.clock()
+
+local function rootOf(plr)
+	return plr and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+end
+
+-- while I stand around, an NPC sometimes walks over to a player near me
+local function visitTarget(rec, mine, scared, now)
+	if not mine then return nil end
+	if not stillSpot or (mine.Position - stillSpot).Magnitude > 3 then
+		stillSpot, stillSince = mine.Position, now
+	end
+	if scared or now - stillSince < IDLE_TIME then
+		rec.visit = nil
+		return nil
+	end
+	local visit = rec.visit
+	if visit then
+		local theirs = rootOf(visit.player)
+		if theirs and now < visit.untilT and (theirs.Position - mine.Position).Magnitude < VISIT_RANGE then
+			return theirs
+		end
+		rec.visit, rec.nextVisit = nil, now + math.random(8, 20)
+	elseif now > (rec.nextVisit or 0) then
+		local near = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local theirs = plr ~= lp and rootOf(plr)
+			if theirs and (theirs.Position - mine.Position).Magnitude < VISIT_RANGE then
+				table.insert(near, plr)
+			end
+		end
+		if #near > 0 then
+			rec.visit = { player = near[math.random(#near)], untilT = now + 10 }
+			rec.goal, rec.show, rec.emote = nil, nil, nil
+			return rootOf(rec.visit.player)
+		end
+		rec.nextVisit = now + 4
+	end
+	return nil
+end
+
 local function wander(rec, dt)
 	local root = rec.root
 	local pos = root.Position
@@ -1547,11 +1590,12 @@ local function wander(rec, dt)
 			rec.goal, rec.air, rec.show = nil, false, nil
 		end
 	end
+	local visiting = visitTarget(rec, mine, scared, now)
 	if scared then
 		rec.emote, rec.show = nil, nil
 	elseif rec.emote and now > rec.emoteEnd then
 		rec.emote = nil
-	elseif not rec.emote and not rec.show and now > (rec.nextEmote or 0) and distance < 40 then
+	elseif not visiting and not rec.emote and not rec.show and now > (rec.nextEmote or 0) and distance < 40 then
 		local front = frontOfMe((rec.index - 1.5) * 5)
 		if front then rec.show, rec.showUntil = front.Position, now + 8 end
 	end
@@ -1583,6 +1627,17 @@ local function wander(rec, dt)
 				direction = try
 				break
 			end
+		end
+	elseif visiting then
+		local ahead = Vector3.new(visiting.CFrame.LookVector.X, 0, visiting.CFrame.LookVector.Z)
+		local spot = visiting.Position + (ahead.Magnitude > 0.05 and ahead.Unit or Vector3.zAxis) * 4
+			+ visiting.CFrame.RightVector * (rec.index - 1.5) * 4
+		local gap = Vector3.new(spot.X - pos.X, 0, spot.Z - pos.Z)
+		if gap.Magnitude > 1.5 and not workspace:Raycast(pos, gap.Unit * 2, wanderParams) then
+			direction = gap.Unit
+		elseif not rec.visit.waved then
+			rec.visit.waved = true
+			rec.emote, rec.emoteEnd = "wave", now + 3
 		end
 	elseif distance > WANDER_RANGE and distance < math.huge then
 		speed = FOLLOW_SPEED
@@ -1642,6 +1697,10 @@ local function wander(rec, dt)
 	local current = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
 	local wanted = direction
 	if not wanted and away and (rec.emote or distance <= (holding and 18 or 7)) and distance > 0.1 then wanted = -away.Unit end
+	if visiting and not direction then
+		local toThem = Vector3.new(visiting.Position.X - pos.X, 0, visiting.Position.Z - pos.Z)
+		if toThem.Magnitude > 0.1 then wanted = toThem.Unit end
+	end
 	local look = current
 	if wanted then
 		look = current:Lerp(wanted, 1 - math.exp(-10 * dt))
@@ -1656,7 +1715,9 @@ local function wander(rec, dt)
 	end
 	local walk = rec.tracks.walk
 	if walk and moving then walk:AdjustSpeed(speed / 8) end
-	turnHead(rec, not scared and distance < LOOK_RANGE and mine.Position or nil, dt)
+	local lookAt = not scared and distance < LOOK_RANGE and mine.Position or nil
+	if visiting then lookAt = visiting.Position end
+	turnHead(rec, lookAt, dt)
 end
 
 -- a hat still joined to the character drags the whole body wherever it gets moved
