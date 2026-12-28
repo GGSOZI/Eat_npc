@@ -14,7 +14,14 @@ local WALK_SPEED = 7
 local JUMP_POWER = 50
 local FLEE_SPEED = 14
 local FLEE_TIME = 8
-local IDLE_TIME = 12
+local IDLE_TIME = 6
+local PANIC_TIME = 1.3
+local QUIET_TIME = 20
+local CATCH_DISTANCE = 4.5
+local SPARE_DISTANCE = 12
+local EMOTES = { "laugh", "laugh", "laugh", "laugh", "laugh", "wave", "dance", "dance2", "dance3" }
+local VISIT_EMOTES = { "laugh", "laugh", "laugh", "wave", "wave", "cheer" }
+local BEG_LINES = { "please don't!", "I beg you, spare me!", "not me, please!", "I'll do anything!", "please... I want to live!" }
 local VISIT_RANGE = 35
 local SIGHT_RANGE = 45
 local FLEE_RANGE = 12
@@ -665,13 +672,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function()
 	for npc in pairs(lost) do
 		if not npc.Parent then
 			heal(npc)
-		elseif not hatNPCs[npc] and not down[npc] and legsLost(npc) > 0 then
-			local hum = npc:FindFirstChildOfClass("Humanoid")
-			if hum and hum.Health > 0 and hum.MoveDirection.Magnitude > 0.1
-				and hum.FloorMaterial ~= Enum.Material.Air then
-				hum.Jump = true
-				hum:ChangeState(Enum.HumanoidStateType.Jumping)
-			end
 		end
 	end
 end))
@@ -695,11 +695,17 @@ local function scareWitnesses(victim)
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.RespectCanCollide = true
 	params.FilterDescendantsInstances = { char, victim }
+	local taken = hatNPCs[victim]
+	if taken then taken.beg, taken.air, taken.emote, taken.show, taken.visit = false, false, nil, nil, nil end
 	for model, rec in pairs(hatNPCs) do
 		if model ~= victim and rec.root and not rec.eaten then
 			local offset = mine.Position - rec.root.Position
 			if offset.Magnitude < SIGHT_RANGE and not workspace:Raycast(rec.root.Position, offset, params) then
-				rec.fleeUntil = os.clock() + FLEE_TIME
+				local now = os.clock()
+				rec.beg = false
+				rec.panicUntil = now + PANIC_TIME
+				rec.fleeUntil = rec.panicUntil + FLEE_TIME
+				rec.quietUntil = now + QUIET_TIME
 			end
 		end
 	end
@@ -774,6 +780,28 @@ local function eat(npc, limb)
 			nHum.PlatformStand = wasStanding
 			nHum.BreakJointsOnDeath = wasBreak
 			nHum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
+	end
+	local function freeze()
+		for part, value in pairs(collides) do part.CanCollide = value end
+		if nHum.Parent then
+			nHum.PlatformStand = false
+			nHum.WalkSpeed, nHum.JumpPower, nHum.AutoRotate = 0, 0, false
+			nHum.Jump = false
+			if nRoot.Parent then
+				nHum:MoveTo(nRoot.Position)
+				nRoot.Anchored = true
+			end
+		end
+	end
+	local function die()
+		for part, value in pairs(collides) do part.CanCollide = value end
+		if nRoot.Parent then nRoot.Anchored = false end
+		if nHum.Parent then
+			nHum.BreakJointsOnDeath = false
+			nHum.PlatformStand = true
+			nHum.Health = 0
+			nHum:ChangeState(Enum.HumanoidStateType.Dead)
 		end
 	end
 	nHum.PlatformStand = true
@@ -852,7 +880,7 @@ local function eat(npc, limb)
 					if info.saved[obj] == nil then info.saved[obj] = value end
 				end
 				table.clear(saved)
-				revive()
+				if hatRec then revive() else freeze() end
 				if legsLost(npc) == 2 and theirs.root and not info.rootJoint then
 					info.rootJoint, info.rootC0 = theirs.root, theirs.root.C0
 					theirs.root.C0 = CFrame.new(0, -2, 0) * info.rootC0
@@ -862,7 +890,7 @@ local function eat(npc, limb)
 				revive()
 			end
 		elseif completed and not hatRec and npc.Parent then
-			fakeRespawn()
+			die()
 		else
 			restoreLook()
 			revive()
@@ -1469,7 +1497,7 @@ local function makeRig(position)
 	for name, id in pairs({
 		idle = 180435571, walk = 180426354, wave = 128777973, laugh = 129423131,
 		dance = 182435998, dance2 = 182436842, dance3 = 182436935,
-		jump = 125750702, fall = 180436148,
+		jump = 125750702, fall = 180436148, cheer = 129423030,
 	}) do
 		local animation = Instance.new("Animation")
 		animation.AnimationId = "rbxassetid://" .. id
@@ -1499,6 +1527,7 @@ local function spawnRig(rec)
 	rec.rig, rec.root, rec.tracks = makeRig(position)
 	rec.home, rec.goal, rec.pause, rec.anim = position, nil, 0, nil
 	rec.loose, rec.eaten, rec.eating = nil, false, false
+	rec.beg, rec.panicUntil, rec.fleeUntil = false, nil, nil
 	rec.air, rec.floor, rec.emote, rec.show, rec.nextEmote = false, nil, nil, nil, os.clock() + math.random(5, 10)
 	rec.root.CFrame = CFrame.lookAt(position, position - look)
 	for _, it in ipairs(rec.items) do it.gone = false end
@@ -1545,7 +1574,7 @@ local function visitTarget(rec, mine, scared, now)
 		if theirs and now < visit.untilT and (theirs.Position - mine.Position).Magnitude < VISIT_RANGE then
 			return theirs
 		end
-		rec.visit, rec.nextVisit = nil, now + math.random(8, 20)
+		rec.visit, rec.nextVisit = nil, now + math.random(4, 10)
 	elseif now > (rec.nextVisit or 0) then
 		local near = {}
 		for _, plr in ipairs(Players:GetPlayers()) do
@@ -1555,13 +1584,49 @@ local function visitTarget(rec, mine, scared, now)
 			end
 		end
 		if #near > 0 then
-			rec.visit = { player = near[math.random(#near)], untilT = now + 10 }
+			rec.visit = { player = near[math.random(#near)], untilT = now + 14 }
 			rec.goal, rec.show, rec.emote = nil, nil, nil
 			return rootOf(rec.visit.player)
 		end
 		rec.nextVisit = now + 4
 	end
 	return nil
+end
+
+local function say(rec, text)
+	local head = rec.rig:FindFirstChild("Head")
+	if head then
+		pcall(function() game:GetService("TextChatService"):DisplayBubble(head, text) end)
+	end
+end
+
+local function limbGoal(motor, goal)
+	motor.Transform = motor.C0:Inverse() * goal * motor.C1
+end
+
+local function kneel(rec, now)
+	local motors = getMotors(rec.rig)
+	local shake = math.sin(now * 14) * 0.08
+	local drop = legsLost(rec.rig) == 2 and 0 or 1.5
+	if motors.root then limbGoal(motors.root, CFrame.new(0, -drop, 0) * CFrame.Angles(math.rad(-10), 0, 0)) end
+	if motors.neck then
+		limbGoal(motors.neck, CFrame.new(0, 1.5, 0) * CFrame.Angles(math.rad(22), math.sin(now * 6) * 0.15, 0))
+	end
+	for side, key in pairs({ [1] = "rs", [-1] = "ls" }) do
+		local motor = motors[key]
+		if motor then
+			local pivot = Vector3.new(1.25 * side, 0.5, 0)
+			local aim = Vector3.new(-0.65 * side, 0.2 + shake, -1).Unit
+			local centre = pivot + aim * 0.8
+			limbGoal(motor, CFrame.lookAt(centre, centre + aim) * CFrame.Angles(math.rad(90), 0, 0))
+		end
+	end
+	for side, key in pairs({ [1] = "rh", [-1] = "lh" }) do
+		local motor = motors[key]
+		if motor then
+			limbGoal(motor, CFrame.new(0.5 * side, -1, 0.9) * CFrame.Angles(math.rad(-90), 0, 0))
+		end
+	end
 end
 
 local function wander(rec, dt)
@@ -1590,6 +1655,35 @@ local function wander(rec, dt)
 			rec.goal, rec.air, rec.show = nil, false, nil
 		end
 	end
+	local panicking = now < (rec.panicUntil or 0)
+
+	if scared and not panicking and not rec.beg and distance < CATCH_DISTANCE then
+		rec.beg, rec.air, rec.emote, rec.show, rec.visit, rec.nextLine = true, false, nil, nil, nil, 0
+		for _, track in pairs(rec.tracks) do track:Stop(0) end
+		rec.anim = nil
+	end
+	if rec.beg then
+		if distance > SPARE_DISTANCE then
+			rec.beg, rec.fleeUntil, rec.nextVisit = false, 0, now + 6
+			for _, motor in pairs(getMotors(rec.rig)) do motor.Transform = CFrame.new() end
+			rec.emote, rec.emoteEnd = "cheer", now + 4
+			say(rec, "thank you!!")
+			scared = false
+		else
+			local below = workspace:Raycast(pos + Vector3.yAxis, Vector3.new(0, -300, 0), wanderParams)
+			if below then pos = Vector3.new(pos.X, below.Position.Y + 3, pos.Z) end
+			local toMe = distance > 0.1 and -away.Unit or root.CFrame.LookVector
+			root.CFrame = CFrame.lookAt(pos, pos + toMe)
+			turnHead(rec, nil, dt)
+			kneel(rec, now)
+			if now >= rec.nextLine then
+				rec.nextLine = now + 2.5
+				say(rec, BEG_LINES[math.random(#BEG_LINES)])
+			end
+			return
+		end
+	end
+
 	local visiting = visitTarget(rec, mine, scared, now)
 	if scared then
 		rec.emote, rec.show = nil, nil
@@ -1602,8 +1696,7 @@ local function wander(rec, dt)
 	if rec.show then
 		local gap = Vector3.new(rec.show.X - pos.X, 0, rec.show.Z - pos.Z)
 		if gap.Magnitude < 1.5 or now > rec.showUntil then
-			local list = { "laugh", "wave", "dance", "dance2", "dance3" }
-			rec.emote = list[math.random(#list)]
+			rec.emote = now < (rec.quietUntil or 0) and "wave" or EMOTES[math.random(#EMOTES)]
 			rec.emoteEnd = now + (string.find(rec.emote, "dance") and 6 or 3)
 			rec.nextEmote = rec.emoteEnd + math.random(8, 16)
 			rec.show = nil
@@ -1617,6 +1710,8 @@ local function wander(rec, dt)
 			direction, rec.showUntil = nil, 0
 		end
 	elseif rec.emote then
+		rec.goal = nil
+	elseif panicking then
 		rec.goal = nil
 	elseif scared then
 		speed = FLEE_SPEED
@@ -1635,9 +1730,10 @@ local function wander(rec, dt)
 		local gap = Vector3.new(spot.X - pos.X, 0, spot.Z - pos.Z)
 		if gap.Magnitude > 1.5 and not workspace:Raycast(pos, gap.Unit * 2, wanderParams) then
 			direction = gap.Unit
-		elseif not rec.visit.waved then
-			rec.visit.waved = true
-			rec.emote, rec.emoteEnd = "wave", now + 3
+		elseif now >= (rec.visit.nextAct or 0) then
+			rec.emote = now < (rec.quietUntil or 0) and "wave" or VISIT_EMOTES[math.random(#VISIT_EMOTES)]
+			rec.emoteEnd = now + 3
+			rec.visit.nextAct = now + 4
 		end
 	elseif distance > WANDER_RANGE and distance < math.huge then
 		speed = FOLLOW_SPEED
@@ -1671,14 +1767,16 @@ local function wander(rec, dt)
 	local moving = direction ~= nil
 	local floor = workspace:Raycast(pos + Vector3.yAxis, Vector3.new(0, -300, 0), wanderParams)
 	local ground = floor and floor.Position.Y + 3 or pos.Y
-	if legs > 0 then
-		if not rec.air and moving and now >= (rec.nextJump or 0) then
-			rec.air, rec.velocityY, rec.airMove = true, JUMP_POWER, direction * speed
+	if legs > 0 or panicking or rec.air then
+		if not rec.air and (panicking or (legs > 0 and moving)) and now >= (rec.nextJump or 0) then
+			rec.air, rec.velocityY, rec.airMove = true, JUMP_POWER, moving and direction * speed or Vector3.zero
 		end
 		if rec.air then
 			rec.velocityY -= workspace.Gravity * dt
 			local step = rec.airMove * dt
-			if not workspace:Raycast(pos, rec.airMove.Unit * 2, wanderParams) then pos += step end
+			if rec.airMove.Magnitude > 0 and not workspace:Raycast(pos, rec.airMove.Unit * 2, wanderParams) then
+				pos += step
+			end
 			local y = pos.Y + rec.velocityY * dt
 			if rec.velocityY < 0 and y <= ground then
 				y = ground
@@ -1686,6 +1784,7 @@ local function wander(rec, dt)
 			end
 			pos = Vector3.new(pos.X, y, pos.Z)
 		else
+			if moving and legs == 0 then pos += direction * speed * dt end
 			pos = Vector3.new(pos.X, ground, pos.Z)
 		end
 	else
@@ -1708,7 +1807,9 @@ local function wander(rec, dt)
 	end
 	root.CFrame = CFrame.lookAt(pos, pos + look.Unit)
 
-	if rec.air then
+	if panicking then
+		setAnim(rec, "cheer")
+	elseif rec.air then
 		setAnim(rec, rec.velocityY > 0 and "jump" or "fall")
 	else
 		setAnim(rec, moving and (legs > 0 and "idle" or "walk") or rec.emote or "idle")
@@ -1810,7 +1911,12 @@ end
 
 local ignoreResetsUntil = 0
 
+local reanimated = false
+
 local function reanimate()
+	-- running the loader again stacks a second copy on top of the first
+	if reanimated then return end
+	reanimated = true
 	local hold = math.max(Players.RespawnTime, 1) + 9
 	ignoreResetsUntil = os.clock() + hold
 	task.spawn(function()
