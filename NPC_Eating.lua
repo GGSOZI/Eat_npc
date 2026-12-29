@@ -289,15 +289,17 @@ local JOINTS = {
 if _G.EatNPCCleanup then pcall(_G.EatNPCCleanup) end
 local connections, busy, stopCurrent = {}, false, nil
 
+-- 500 sim radius only while ur holding the tool, less lag
 table.insert(connections, RunService.Heartbeat:Connect(function()
-	pcall(function() settings().Physics.AllowSleep = false end)
-	pcall(function() sethiddenproperty(lp, "SimulationRadius", math.huge) end)
-	pcall(function() sethiddenproperty(lp, "MaximumSimulationRadius", math.huge) end)
+	local char = lp.Character
+	if not (char and char:FindFirstChild("Eat NPC")) then return end
+	pcall(sethiddenproperty, lp, "SimulationRadius", 500)
+	pcall(sethiddenproperty, lp, "MaximumSimulationRadius", 500)
 end))
 
 local function getMotors(model)
 	local byName, out = {}, {}
-	for _, d in ipairs(model:GetDescendants()) do
+	for _, d in model:GetDescendants() do
 		local holder = d:FindFirstAncestorOfClass("Model")
 		local oldBody = holder ~= model and holder ~= nil and holder:FindFirstChildOfClass("Humanoid") ~= nil
 		if d:IsA("Motor6D") and d.Part1 and not oldBody then byName[d.Name] = d end
@@ -450,13 +452,13 @@ local function makeStrands(color)
 end
 
 local function updateStrands(list, fromCF, toCF)
-	for _, strand in ipairs(list) do
+	for _, strand in list do
 		local a = fromCF:PointToWorldSpace(strand.offset)
 		local b = toCF:PointToWorldSpace(strand.offset)
 		local length = (b - a).Magnitude
 		local thick = math.clamp(0.14 / (1 + length * 0.5), 0.03, 0.14)
 		local last = a
-		for j, p in ipairs(strand.parts) do
+		for j, p in strand.parts do
 			local k = j / #strand.parts
 			local point = a:Lerp(b, k) - Vector3.new(0, math.sin(k * math.pi) * strand.sag * math.min(length, 2) * 0.5, 0)
 			local dist = (point - last).Magnitude
@@ -468,8 +470,8 @@ local function updateStrands(list, fromCF, toCF)
 end
 
 local function removeStrands(list)
-	for _, strand in ipairs(list) do
-		for _, p in ipairs(strand.parts) do
+	for _, strand in list do
+		for _, p in strand.parts do
 			p.Anchored = false
 			Debris:AddItem(p, 1.5)
 		end
@@ -484,15 +486,15 @@ local function hidePart(npc, part, saved)
 		end
 	end
 	hide(part)
-	for _, d in ipairs(part:GetDescendants()) do hide(d) end
-	for _, acc in ipairs(npc:GetChildren()) do
+	for _, d in part:GetDescendants() do hide(d) end
+	for _, acc in npc:GetChildren() do
 		local handle = acc:IsA("Accessory") and acc:FindFirstChild("Handle")
 		if handle then
-			for _, joint in ipairs(handle:GetJoints()) do
+			for _, joint in handle:GetJoints() do
 				if joint:IsA("JointInstance") or joint:IsA("WeldConstraint") then
 					if joint.Part0 == part or joint.Part1 == part then
 						hide(handle)
-						for _, d in ipairs(handle:GetDescendants()) do hide(d) end
+						for _, d in handle:GetDescendants() do hide(d) end
 					end
 				end
 			end
@@ -602,7 +604,7 @@ local function throwHead(npc, head, velocity, keep)
 		part.Archivable = true
 		local c = part:Clone()
 		part.Archivable = was
-		for _, d in ipairs(c:GetDescendants()) do
+		for _, d in c:GetDescendants() do
 			if d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("Script") or d:IsA("LocalScript") then
 				d:Destroy()
 			end
@@ -617,10 +619,10 @@ local function throwHead(npc, head, velocity, keep)
 	loose.CanCollide = true
 	loose.Massless = false
 
-	for _, acc in ipairs(npc:GetChildren()) do
+	for _, acc in npc:GetChildren() do
 		local handle = acc:IsA("Accessory") and acc:FindFirstChild("Handle")
 		if handle then
-			for _, joint in ipairs(handle:GetJoints()) do
+			for _, joint in handle:GetJoints() do
 				if (joint:IsA("JointInstance") or joint:IsA("WeldConstraint"))
 					and (joint.Part0 == head or joint.Part1 == head) then
 					local hat = copy(handle)
@@ -711,17 +713,121 @@ local function scareWitnesses(victim)
 	end
 end
 
+-- for npcs with weird bodies, we just grab the whole thing and shrink it
+local function eatCustom(npc, nHum, nRoot, char, root)
+	busy = true
+	local mine, myState = getMotors(char), { written = {}, soft = {} }
+	local oldScale, oldPivot = npc:GetScale(), npc:GetPivot()
+	local box, size = npc:GetBoundingBox()
+	local off = oldPivot:PointToObjectSpace(box.Position)
+	local base = root.CFrame
+	local wasAnchored, wasStanding = root.Anchored, nHum.PlatformStand
+	root.Anchored = true
+	nHum.PlatformStand = true
+
+	local parts, animators = {}, {}
+	for _, d in npc:GetDescendants() do
+		if d:IsA("BasePart") then
+			parts[d] = { d.CanCollide, d.Transparency }
+			d.CanCollide = false
+		elseif d:IsA("Decal") then
+			parts[d] = { false, d.Transparency }
+		elseif d:IsA("Animator") then
+			for _, track in d:GetPlayingAnimationTracks() do track:Stop(0) end
+			animators[d] = d.Parent
+			d.Parent = nil
+		end
+	end
+
+	-- turn it so it looks at u
+	local look = nRoot.CFrame.LookVector
+	local face = math.atan2(base.LookVector.X, base.LookVector.Z) - math.atan2(-look.X, -look.Z)
+	local rot = CFrame.Angles(0, face, 0) * oldPivot.Rotation
+	local hold = base:PointToWorldSpace(Vector3.new(0, 0.5, -1.5 - size.Z / 2))
+
+	local start, nextSound, bit = os.clock(), 1, false
+	local conn
+
+	local function finish(done)
+		conn:Disconnect()
+		for _, m in mine do m.Transform = CFrame.new() end
+		if root.Parent then root.Anchored = wasAnchored end
+		for animator, parent in animators do pcall(function() animator.Parent = parent end) end
+		if npc.Parent then
+			npc:ScaleTo(oldScale)
+			for obj, old in parts do
+				if obj:IsA("BasePart") then obj.CanCollide = old[1] end
+				obj.Transparency = done and 1 or old[2]
+			end
+			if done then
+				nHum.Health = 0
+				nHum:ChangeState(Enum.HumanoidStateType.Dead)
+			else
+				npc:PivotTo(oldPivot)
+				nHum.PlatformStand = wasStanding
+			end
+		end
+		busy, stopCurrent = false, nil
+	end
+	stopCurrent = function() finish(false) end
+
+	conn = RunService.Stepped:Connect(function(_, dt)
+		local t = os.clock() - start
+		if not npc.Parent or not nRoot.Parent then return finish(false) end
+		if t >= LENGTH then return finish(true) end
+
+		local live = readPose(mine, myState)
+		applyFrames(PLAYER_FRAMES, mine, t)
+		writePose(mine, myState, live, smooth(t / FADE_IN) * smooth((LENGTH - t) / FADE_OUT), dt)
+
+		local head = char:FindFirstChild("Head")
+		if not head then return finish(false) end
+		local mouth = head.CFrame:PointToWorldSpace(Vector3.new(0, -0.3, -0.6))
+		local amount = smooth((t - SNAP_TIME) / (BODY_TIME - SNAP_TIME + BODY_SHRINK))
+		local k = math.max(1 - amount, 0.05)
+		local pos = box.Position:Lerp(hold, smooth(t / GRAB_TIME)):Lerp(mouth, amount)
+
+		npc:ScaleTo(oldScale * k)
+		npc:PivotTo(CFrame.new(pos) * rot * CFrame.new(-off * k))
+		for obj in parts do
+			if obj:IsA("BasePart") then
+				obj.AssemblyLinearVelocity = Vector3.zero
+				obj.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+
+		if t >= SNAP_TIME and not bit then
+			bit = true
+			playSound(root, { 0, RIP_SOUND, 2, 1 })
+			burst(mouth, BLOOD_COUNT)
+		end
+		while SOUNDS[nextSound] and t >= SOUNDS[nextSound][1] do
+			playSound(root, SOUNDS[nextSound])
+			nextSound += 1
+		end
+	end)
+end
+
+-- normal r6 body or a custom one?
+local function isCustom(npc, nHum)
+	local torso = npc:FindFirstChild("Torso")
+	if nHum.RigType ~= Enum.HumanoidRigType.R6 or not torso or torso.Transparency >= 1 then return true end
+	local m = getMotors(npc)
+	return not (m.root and m.neck and npc:FindFirstChild("Head"))
+end
+
 local function eat(npc, limb)
 	if busy or down[npc] or (hatNPCs[npc] and hatNPCs[npc].eaten) then return end
 	local char = lp.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	local nHum = npc:FindFirstChildOfClass("Humanoid")
-	local nRoot = npc:FindFirstChild("HumanoidRootPart")
+	local nRoot = npc:FindFirstChild("HumanoidRootPart") or (nHum and nHum.RootPart) or npc.PrimaryPart
 	if not (hum and root and nHum and nRoot) then return end
 	if hum.Health <= 0 or nHum.Health <= 0 then return end
-	if hum.RigType ~= Enum.HumanoidRigType.R6 or nHum.RigType ~= Enum.HumanoidRigType.R6 then return end
+	if hum.RigType ~= Enum.HumanoidRigType.R6 then return end
 	scareWitnesses(npc)
+	if not hatNPCs[npc] and isCustom(npc, nHum) then return eatCustom(npc, nHum, nRoot, char, root) end
 	busy = true
 
 	local mine, theirs = getMotors(char), getMotors(npc)
@@ -753,10 +859,10 @@ local function eat(npc, limb)
 
 	local collides, scripts, animators = {}, {}, {}
 	local wasStanding, wasBreak = nHum.PlatformStand, nHum.BreakJointsOnDeath
-	for _, d in ipairs(npc:GetDescendants()) do
+	for _, d in npc:GetDescendants() do
 		if d:IsA("Animator") then
 			if not hatRec then
-				for _, track in ipairs(d:GetPlayingAnimationTracks()) do track:Stop(0) end
+				for _, track in d:GetPlayingAnimationTracks() do track:Stop(0) end
 				animators[d] = d.Parent
 				d.Parent = nil
 			end
@@ -867,7 +973,7 @@ local function eat(npc, limb)
 	local function finish(completed)
 		if finished then return end
 		finished = true
-		for _, c in ipairs(conns) do c:Disconnect() end
+		for _, c in conns do c:Disconnect() end
 		if strands then removeStrands(strands) strands = nil end
 		stopPull()
 		for _, m in pairs(mine) do m.Transform = CFrame.new() end
@@ -993,7 +1099,7 @@ local function eat(npc, limb)
 		applyFrames(VICTIM_FRAMES, theirs, t)
 
 		struggle(theirs, t)
-		for _, key in ipairs({ "rs", "ls" }) do
+		for _, key in { "rs", "ls" } do
 			local m = theirs[key]
 			if m then m.Transform = m.Transform.Rotation end
 		end
@@ -1058,7 +1164,7 @@ local function eat(npc, limb)
 
 		local hand = myArm.CFrame:PointToWorldSpace(Vector3.new(0, -1, 0))
 		local mouth = myHead and myHead.CFrame:PointToWorldSpace(Vector3.new(0, -0.2, -0.6)) or hand
-		for i, info in ipairs(VANISH) do
+		for i, info in VANISH do
 			local begin, name = info[1], info[2]
 			local part = npc:FindFirstChild(name)
 			if part and t >= begin and not (lost[npc] and lost[npc].parts[name]) then
@@ -1084,7 +1190,7 @@ local function eat(npc, limb)
 			local goalPos = torsoCF.Position:Lerp(hand:Lerp(mouth, amount), smooth((t - BODY_TIME) / 0.25))
 			local newTorso = CFrame.new(goalPos) * torsoCF.Rotation
 			rj.Transform = rj.C0:Inverse() * spot:Inverse() * newTorso * rj.C1
-			for _, key in ipairs({ "rh", "lh" }) do
+			for _, key in { "rh", "lh" } do
 				local m = theirs[key]
 				if m then
 					local natural = torsoCF * m.C0 * m.Transform * m.C1:Inverse()
@@ -1093,12 +1199,12 @@ local function eat(npc, limb)
 					m.Transform = m.C0:Inverse() * newTorso:Inverse() * goal * m.C1
 				end
 			end
-			for _, name in ipairs({ "Torso", "Right Leg", "Left Leg" }) do
+			for _, name in { "Torso", "Right Leg", "Left Leg" } do
 				local part = npc:FindFirstChild(name)
 				if part then shrinkPart(part, amount, sizes) end
 			end
 			if amount >= 1 then
-				for _, d in ipairs(npc:GetDescendants()) do
+				for _, d in npc:GetDescendants() do
 					if d:IsA("BasePart") or d:IsA("Decal") then
 						if saved[d] == nil then saved[d] = d.Transparency end
 						d.Transparency = 1
@@ -1135,7 +1241,7 @@ end
 
 local function removeCopies(keep)
 	for _, container in pairs(toolContainers()) do
-		for _, child in ipairs(container:GetChildren()) do
+		for _, child in container:GetChildren() do
 			if child ~= keep and child:IsA("Tool") and child.Name == "Eat NPC" then child:Destroy() end
 		end
 	end
@@ -1157,16 +1263,26 @@ local function pickTarget(mouse)
 	for model, rec in pairs(hatNPCs) do
 		if model.Parent and not rec.eaten then models[model] = true end
 	end
-	for _, d in ipairs(workspace:GetDescendants()) do
+	for _, d in workspace:GetDescendants() do
 		if d:IsA("Humanoid") and d.Health > 0 and d.Parent:IsA("Model") and isTarget(d.Parent) then
 			models[d.Parent] = true
 		end
 	end
 
+	-- clicked right on it? works even if the parts have weird names
+	local hit = mouse.Target
+	local model = hit and hit:FindFirstAncestorOfClass("Model")
+	while model do
+		if models[model] then
+			return model, table.find(BODY_PARTS, hit.Name) and hit.Parent == model and hit.Name or nil
+		end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+
 	local click = Vector2.new(mouse.X, mouse.Y)
 	local best, bestName, bestScore = nil, nil, CLICK_RADIUS
 	for model in pairs(models) do
-		for _, name in ipairs(BODY_PARTS) do
+		for _, name in BODY_PARTS do
 			local part = model:FindFirstChild(name)
 			local gone = lost[model] and lost[model].parts[name]
 			if part and part:IsA("BasePart") and not gone then
@@ -1195,7 +1311,8 @@ local function giveTool()
 	tool.Activated:Connect(function()
 		local model, name = pickTarget(mouse)
 		if not model then return end
-		local limb = LIMB_KEYS[name] and name or nil
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		local limb = LIMB_KEYS[name] and (hatNPCs[model] or not isCustom(model, hum)) and name or nil
 		if limb and lost[model] and lost[model].parts[limb] then return end
 		eat(model, limb)
 	end)
@@ -1241,7 +1358,7 @@ _G.EatNPCCleanup = function()
 	if stopCurrent then stopCurrent() end
 	for _, done in pairs(table.clone(down)) do done() end
 	for npc in pairs(table.clone(lost)) do heal(npc) end
-	for _, c in ipairs(connections) do c:Disconnect() end
+	for _, c in connections do c:Disconnect() end
 	if tool then tool:Destroy() end
 	if promptGui then promptGui:Destroy() end
 	if stopHats then stopHats() end
@@ -1329,8 +1446,8 @@ local function detach(acc)
 end
 
 local function isNpcKey(key)
-	for _, items in ipairs(NPC_DATA) do
-		for _, it in ipairs(items) do
+	for _, items in NPC_DATA do
+		for _, it in items do
 			if it.key == key then return true end
 		end
 	end
@@ -1358,14 +1475,14 @@ local function release(acc, handle)
 		local ok, owned = pcall(owns, handle)
 		if not ok or owned then break end
 		if setHidden then
-			pcall(setHidden, lp, "SimulationRadius", 1000)
-			pcall(setHidden, lp, "MaximumSimulationRadius", 1000)
+			pcall(setHidden, lp, "SimulationRadius", 500)
+			pcall(setHidden, lp, "MaximumSimulationRadius", 500)
 		end
 		task.wait()
 	end
 	if not handle.Parent then return false end
 	local function strip()
-		for _, joint in ipairs(handle:GetChildren()) do
+		for _, joint in handle:GetChildren() do
 			if joint:IsA("JointInstance") or joint:IsA("WeldConstraint") then joint:Destroy() end
 		end
 	end
@@ -1382,7 +1499,7 @@ local function claim(acc)
 	local handle = acc:WaitForChild("Handle", 5)
 	if not handle or acc:GetAttribute("Orbit") then return end
 	local key = keyOf(handle)
-	for _, it in ipairs(pending) do
+	for _, it in pending do
 		if not it.handle and not it.claiming and it.key == key then
 			it.claiming = handle
 			acc:SetAttribute("Orbit", true)
@@ -1415,7 +1532,7 @@ local function fetch(list)
 	for _ = 1, 8 do
 		pending = {}
 		local ids = {}
-		for _, it in ipairs(list) do
+		for _, it in list do
 			if not alive(it) then
 				it.handle = nil
 				table.insert(pending, it)
@@ -1438,16 +1555,16 @@ local function fetch(list)
 		repeat
 			task.wait(0.1)
 			local char = lp.Character
-			for _, child in ipairs(char and char:GetChildren() or {}) do
+			for _, child in char and char:GetChildren() or {} do
 				task.spawn(claim, child)
 			end
 			local left = 0
-			for _, it in ipairs(pending) do
+			for _, it in pending do
 				if not it.handle then left += 1 end
 			end
 		until left == 0 or os.clock() > stop
 	end
-	for _, it in ipairs(list) do
+	for _, it in list do
 		if not alive(it) then return false end
 	end
 	return true
@@ -1530,7 +1647,7 @@ local function spawnRig(rec)
 	rec.beg, rec.panicUntil, rec.fleeUntil = false, nil, nil
 	rec.air, rec.floor, rec.emote, rec.show, rec.nextEmote = false, nil, nil, nil, os.clock() + math.random(5, 10)
 	rec.root.CFrame = CFrame.lookAt(position, position - look)
-	for _, it in ipairs(rec.items) do it.gone = false end
+	for _, it in rec.items do it.gone = false end
 	hatNPCs[rec.rig] = rec
 	setAnim(rec, "idle")
 end
@@ -1577,7 +1694,7 @@ local function visitTarget(rec, mine, scared, now)
 		rec.visit, rec.nextVisit = nil, now + math.random(4, 10)
 	elseif now > (rec.nextVisit or 0) then
 		local near = {}
-		for _, plr in ipairs(Players:GetPlayers()) do
+		for _, plr in Players:GetPlayers() do
 			local theirs = plr ~= lp and rootOf(plr)
 			if theirs and (theirs.Position - mine.Position).Magnitude < VISIT_RANGE then
 				table.insert(near, plr)
@@ -1633,7 +1750,7 @@ local function wander(rec, dt)
 	local root = rec.root
 	local pos = root.Position
 	local skip = { rec.rig, fx }
-	for _, plr in ipairs(Players:GetPlayers()) do
+	for _, plr in Players:GetPlayers() do
 		if plr.Character then table.insert(skip, plr.Character) end
 	end
 	wanderParams.FilterDescendantsInstances = skip
@@ -1716,7 +1833,7 @@ local function wander(rec, dt)
 	elseif scared then
 		speed = FLEE_SPEED
 		rec.goal, rec.pause = nil, 0
-		for _, angle in ipairs({ 0, 50, -50, 100, -100 }) do
+		for _, angle in { 0, 50, -50, 100, -100 } do
 			local try = CFrame.Angles(0, math.rad(angle), 0):VectorToWorldSpace(away.Unit)
 			if not workspace:Raycast(pos, try * 3, wanderParams) then
 				direction = try
@@ -1739,7 +1856,7 @@ local function wander(rec, dt)
 		speed = FOLLOW_SPEED
 		rec.goal, rec.home = nil, mine.Position
 		local toMe = -away.Unit
-		for _, angle in ipairs({ 0, 45, -45, 90, -90 }) do
+		for _, angle in { 0, 45, -45, 90, -90 } do
 			local try = CFrame.Angles(0, math.rad(angle), 0):VectorToWorldSpace(toMe)
 			if not workspace:Raycast(pos, try * 3, wanderParams) then
 				direction = try
@@ -1823,21 +1940,21 @@ end
 
 -- a hat still joined to the character drags the whole body wherever it gets moved
 local function freed(handle)
-	for _, joint in ipairs(handle:GetJoints()) do
+	for _, joint in handle:GetJoints() do
 		joint:Destroy()
 	end
 	return handle.AssemblyRootPart == handle
 end
 
 local function followHats()
-	for i, handle in ipairs(spares) do
+	for i, handle in spares do
 		if handle:IsDescendantOf(workspace) and freed(handle) then
 			handle.CFrame = CFrame.new(i * 8, 4200, 40)
 			handle.AssemblyLinearVelocity = Vector3.new(0, 30, 0)
 		end
 	end
-	for _, rec in ipairs(records) do
-		for i, it in ipairs(rec.items) do
+	for _, rec in records do
+		for i, it in rec.items do
 			if alive(it) and freed(it.handle) then
 				local source = rec.rig and rec.rig:FindFirstChild(it.part)
 				local k = 1
@@ -1874,7 +1991,7 @@ afterEaten = function(rec, completed)
 	if rec.loose then rec.loose:Destroy() end
 	rec.loose, rec.emote, rec.show = nil, nil, nil
 	if completed then heal(rec.rig) end
-	for _, it in ipairs(rec.items) do it.gone = false end
+	for _, it in rec.items do it.gone = false end
 	rec.goal, rec.pause, rec.anim = nil, 0, nil
 	if not completed then
 		rec.eating = false
@@ -1900,7 +2017,7 @@ end
 local resetCount = 0
 
 local function gather()
-	for _, rec in ipairs(records) do
+	for _, rec in records do
 		local front = rec.rig and not rec.eating and frontOfMe((rec.index - 1.5) * 7)
 		if front then
 			rec.home, rec.goal = front.Position, nil
@@ -1931,8 +2048,8 @@ end
 
 local function allItems()
 	local list = {}
-	for _, rec in ipairs(records) do
-		for _, it in ipairs(rec.items) do table.insert(list, it) end
+	for _, rec in records do
+		for _, it in rec.items do table.insert(list, it) end
 	end
 	return list
 end
@@ -1946,13 +2063,13 @@ local function regrabHats()
 	if not running or mine ~= resetCount then return end
 	gather()
 	busyFetching = true
-	for _, rec in ipairs(records) do
-		for _, it in ipairs(rec.items) do
+	for _, rec in records do
+		for _, it in rec.items do
 			if it.handle and it.handle.Parent then it.handle.Parent:Destroy() end
 			it.handle = nil
 		end
 	end
-	for _, handle in ipairs(spares) do
+	for _, handle in spares do
 		if handle.Parent then handle.Parent:Destroy() end
 	end
 	table.clear(spares)
@@ -1967,14 +2084,14 @@ local function startHats()
 		if d:IsA("Accessory") then task.spawn(claim, d) end
 	end))
 	table.insert(connections, RunService.PreSimulation:Connect(function(dt)
-		for _, rec in ipairs(records) do
+		for _, rec in records do
 			if rec.rig and not rec.eating then wander(rec, dt) end
 		end
 	end))
 	table.insert(connections, RunService.PreSimulation:Connect(followHats))
 	table.insert(connections, RunService.Heartbeat:Connect(followHats))
 
-	for index, items in ipairs(NPC_DATA) do
+	for index, items in NPC_DATA do
 		table.insert(records, { index = index, items = items })
 	end
 
@@ -1984,12 +2101,12 @@ local function startHats()
 	if not ok then warn("Hat fetch failed: " .. tostring(got)) end
 	busyFetching = false
 	if not running then return end
-	for _, rec in ipairs(records) do spawnRig(rec) end
+	for _, rec in records do spawnRig(rec) end
 	reanimate()
 	if not running then return end
 
 	local missing = {}
-	for _, it in ipairs(allItems()) do
+	for _, it in allItems() do
 		if not alive(it) then table.insert(missing, it) end
 	end
 	if #missing > 0 then
@@ -2007,9 +2124,9 @@ end
 
 stopHats = function()
 	running = false
-	for _, rec in ipairs(records) do
+	for _, rec in records do
 		if rec.rig then rec.rig:Destroy() end
-		for _, it in ipairs(rec.items) do
+		for _, it in rec.items do
 			if alive(it) then it.handle.Parent:Destroy() end
 		end
 	end
