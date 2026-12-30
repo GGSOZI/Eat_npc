@@ -1334,19 +1334,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function()
 	end
 end))
 
-local TOOLBAR_URL = "https://raw.githubusercontent.com/Jskfhggjxu/NoyaDances/refs/heads/main/CustomToolBarForMobile.lua"
-local env = getgenv and getgenv() or _G
-if not env.EatNPCToolbarLoaded then
-	env.EatNPCToolbarLoaded = true
-	task.spawn(function()
-		local ok, err = pcall(function() loadstring(game:HttpGet(TOOLBAR_URL))() end)
-		if not ok then
-			env.EatNPCToolbarLoaded = false
-			warn("Toolbar failed: " .. tostring(err))
-		end
-	end)
-end
-
 giveTool()
 table.insert(connections, lp.CharacterAdded:Connect(function()
 	if stopCurrent then stopCurrent() end
