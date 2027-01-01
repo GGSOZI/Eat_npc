@@ -1420,6 +1420,7 @@ local REST = {
 }
 
 local records, pending = {}, {}
+local reanimated = false
 local hatFolder = Instance.new("Folder")
 hatFolder.Name = "EatNPCHats"
 hatFolder.Parent = workspace
@@ -1491,6 +1492,11 @@ local function claim(acc)
 			it.claiming = handle
 			acc:SetAttribute("Orbit", true)
 			if release(acc, handle) then
+				if reanimated and not hatFolder:GetAttribute("Warned") then
+					-- came after the reanimate: still welded to you on the server
+					hatFolder:SetAttribute("Warned", true)
+					note("A hat came late. Press Reset once so others see it right")
+				end
 				detach(acc)
 				local mesh = handle:FindFirstChildOfClass("SpecialMesh")
 				it.size, it.scale = handle.Size, mesh and mesh.Scale
@@ -2015,7 +2021,6 @@ end
 
 local ignoreResetsUntil = 0
 
-local reanimated = false
 
 local function reanimate()
 	-- running the loader again stacks a second copy on top of the first
@@ -2043,6 +2048,8 @@ end
 
 local function regrabHats()
 	if os.clock() < ignoreResetsUntil then return end
+	reanimated = false -- new character, so it has to reanimate again
+	hatFolder:SetAttribute("Warned", false)
 	resetCount += 1
 	local mine = resetCount
 	task.wait(math.max(Players.RespawnTime, 1) + 2)
@@ -2086,23 +2093,18 @@ local function startHats()
 	busyFetching = true
 	local ok, got = pcall(fetch, allItems())
 	if not ok then warn("Hat fetch failed: " .. tostring(got)) end
+	if not (ok and got) then pcall(fetch, allItems()) end -- second try BEFORE reanimating
 	busyFetching = false
 	if not running then return end
 	for _, rec in records do spawnRig(rec) end
 	reanimate()
 	if not running then return end
 
-	local missing = {}
 	for _, it in allItems() do
-		if not alive(it) then table.insert(missing, it) end
-	end
-	if #missing > 0 then
-		busyFetching = true
-		local again, all = pcall(fetch, allItems())
-		busyFetching = false
-		if not (again and all) then note("Some hats are still missing") end
-		-- anything picked up after a reanimate stays welded to you until the next one
-		if running then reanimate() end
+		if not alive(it) then
+			note("Some hats are missing. Press Reset once to load them")
+			break
+		end
 	end
 	if running then
 		table.insert(connections, lp.CharacterAdded:Connect(regrabHats))
